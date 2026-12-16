@@ -2,6 +2,23 @@ plugins {
     id "com.android.application"
 }
 
+// Release signing credentials are kept outside the repository, in a properties
+// file readable only by the owner. The file has these keys:
+//   storeFile=/absolute/path/to/release.jks
+//   storePassword=...
+//   keyAlias=...
+//   keyPassword=...
+// Set WIRELESSFILES_SIGNING_PROPERTIES to override the location. Without the
+// file Gradle still builds the release variant, but produces an unsigned APK.
+def signingPropertiesPath = System.getenv("WIRELESSFILES_SIGNING_PROPERTIES")
+        ?: "${System.properties['user.home']}/.config/wirelessfiles/android-release.properties"
+def signingPropertiesFile = file(signingPropertiesPath)
+def signingProperties = new Properties()
+def hasReleaseSigning = signingPropertiesFile.exists()
+if (hasReleaseSigning) {
+    signingPropertiesFile.withInputStream { stream -> signingProperties.load(stream) }
+}
+
 android {
     namespace "dev.wirelessfiles"
     compileSdk 34
@@ -19,8 +36,22 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(signingProperties["storeFile"])
+                storePassword signingProperties["storePassword"]
+                keyAlias signingProperties["keyAlias"]
+                keyPassword signingProperties["keyPassword"]
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
