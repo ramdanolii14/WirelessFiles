@@ -1,0 +1,8 @@
+[package]
+name = "wirelessfiles-icon-gen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wirelessfiles-icon.workspace = true

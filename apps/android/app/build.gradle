@@ -1,0 +1,56 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "dev.wirelessfiles"
+    compileSdk 34
+    ndkVersion "26.3.11579264"
+
+    defaultConfig {
+        applicationId "dev.wirelessfiles"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "0.1.0"
+        ndk {
+            // Matches the ABIs the cargo-ndk command builds.
+            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64"
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+        debug {
+            // Required so the native library loads in debug builds too.
+            debuggable true
+        }
+    }
+
+    sourceSets {
+        main {
+            // The Rust cdylib is placed here by cargo-ndk.
+            jniLibs.srcDirs = ["src/main/jniLibs"]
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+}
+
+dependencies {
+    // No Java or Kotlin dependencies are needed: the interface is entirely in
+    // Rust and the Activity extends the platform NativeActivity. Keeping this
+    // empty avoids pulling Kotlin stdlib versions that clash with each other.
+}

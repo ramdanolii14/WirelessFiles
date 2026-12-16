@@ -1,0 +1,20 @@
+# Rust
+/target/
+**/target/
+
+# Android
+apps/android/app/build/
+apps/android/build/
+apps/android/.gradle/
+apps/android/local.properties
+apps/android/app/src/main/jniLibs/
+# The gradle wrapper jar is checked in on purpose: ./gradlew needs it on a
+# fresh clone, before anything has been downloaded.
+
+# Editor
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store

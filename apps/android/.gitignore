@@ -1,0 +1,10 @@
+# Android build output
+/app/build/
+/build/
+/.gradle/
+/local.properties
+/src/main/jniLibs/
+/gradle/wrapper/gradle-wrapper.jar
+
+# Rust
+/target/

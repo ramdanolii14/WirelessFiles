@@ -1,0 +1,20 @@
+[package]
+name = "wirelessfiles-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wirelessfiles-core.workspace = true
+wirelessfiles-icon.workspace = true
+egui.workspace = true
+eframe = { workspace = true, default-features = false, features = ["glow"] }
+anyhow.workspace = true
+tokio.workspace = true
+# Decoding a user chosen background image. Only PNG is supported, which keeps
+# the dependency small and avoids a full image codec.
+png = "0.17"
+
+# The native file dialog has no Android backend, so it is desktop only.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd.workspace = true

@@ -1,0 +1,38 @@
+[package]
+name = "wirelessfiles-android"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "WirelessFiles for Android, a cdylib loaded by the Activity"
+
+# Standalone workspace: Android is built for a different target triple, so it
+# keeps its own lockfile and does not interfere with the desktop build.
+[workspace]
+
+[lib]
+name = "wirelessfiles_android"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+wirelessfiles-core = { path = "../../crates/core" }
+wirelessfiles-ui = { path = "../../crates/ui" }
+eframe = { version = "0.31", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "android-native-activity",
+] }
+egui = "0.31"
+tracing = { version = "0.1", features = ["log"] }
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = "0.6"
+android_logger = "0.14"
+# Calling the Java file picker. The version matters: android-activity already
+# links 0.22, and two JNI crates in one binary would clash at the ABI level.
+jni = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"

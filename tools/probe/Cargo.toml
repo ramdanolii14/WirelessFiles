@@ -1,0 +1,10 @@
+[package]
+name = "wirelessfiles-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line driver for the WirelessFiles engine, for testing and scripting"
+
+[dependencies]
+wirelessfiles-core.workspace = true
+tokio.workspace = true

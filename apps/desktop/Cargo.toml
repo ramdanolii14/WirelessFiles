@@ -1,0 +1,19 @@
+[package]
+name = "wirelessfiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wirelessfiles"
+path = "src/main.rs"
+
+[dependencies]
+wirelessfiles-core.workspace = true
+wirelessfiles-ui.workspace = true
+eframe.workspace = true
+egui.workspace = true
+wirelessfiles-icon.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
