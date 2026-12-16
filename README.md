@@ -19,6 +19,7 @@ run the same code.
 - Per device X25519 identity key, visible and copyable in Settings.
 - Appearance settings: accent colour, background colour, and an optional PNG
   background image with adjustable strength.
+- Update check against the official GitHub releases page, shown in Settings.
 
 ## How it works
 

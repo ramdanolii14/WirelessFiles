@@ -16,6 +16,7 @@ pub mod discovery;
 pub mod engine;
 pub mod proto;
 pub mod session;
+pub mod update;
 
 pub use engine::{Command, Engine, Event, PeerView, Progress};
 pub use proto::{FileMeta, PROTOCOL_VERSION};

@@ -22,6 +22,7 @@ directories.workspace = true
 tracing.workspace = true
 socket2.workspace = true
 if-addrs.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

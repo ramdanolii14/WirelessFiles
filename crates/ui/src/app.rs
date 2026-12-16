@@ -68,6 +68,10 @@ pub struct App {
 
     pub(crate) icon: Option<egui::TextureHandle>,
 
+    /// Update check against the official GitHub releases page.
+    pub(crate) update_state: UpdateState,
+    update_rx: Option<std::sync::mpsc::Receiver<UpdateResult>>,
+
     /// Development aid. When WIRELESSFILES_SCREENSHOT points at a path, the app
     /// renders a few frames, saves a PNG of the window, then exits. Used by the
     /// automated smoke test to verify that the interface draws.
@@ -80,6 +84,17 @@ pub(crate) struct StatusLine {
     pub(crate) text: String,
     pub(crate) error: bool,
 }
+
+#[derive(Debug, Clone)]
+pub(crate) enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate { latest: String },
+    Available { latest: String, url: String },
+    Failed(String),
+}
+
+type UpdateResult = Result<wirelessfiles_core::update::LatestRelease, String>;
 
 impl App {
     /// Build the app, loading the config from disk.
@@ -130,7 +145,7 @@ impl App {
             Ok("settings") => Tab::Settings,
             _ => Tab::Transfer,
         };
-        Ok(Self {
+        let mut app = Self {
             edit_name: settings.device_name.clone(),
             edit_port: settings.port.to_string(),
             edit_download: config.download_dir().display().to_string(),
@@ -173,7 +188,74 @@ impl App {
             manual_path: String::new(),
             show_secret: false,
             icon,
-        })
+            update_state: UpdateState::Idle,
+            update_rx: None,
+        };
+        app.start_update_check();
+        Ok(app)
+    }
+
+    /// Start an update check on a background thread so a slow network never
+    /// freezes the interface.
+    pub(crate) fn start_update_check(&mut self) {
+        if matches!(self.update_state, UpdateState::Checking) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("wirelessfiles-update".into())
+            .spawn(move || {
+                let result = wirelessfiles_core::update::fetch_latest()
+                    .map_err(|err| format!("{err:#}"));
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.update_rx = Some(rx);
+                self.update_state = UpdateState::Checking;
+            }
+            Err(err) => {
+                self.update_state = UpdateState::Failed(format!(
+                    "could not start the update check: {err}"
+                ));
+            }
+        }
+    }
+
+    fn poll_update_check(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.update_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.update_state = match result {
+                    Ok(release) => {
+                        let current = env!("CARGO_PKG_VERSION");
+                        if wirelessfiles_core::update::is_newer(&release.version, current) {
+                            UpdateState::Available {
+                                latest: release.tag,
+                                url: release.url,
+                            }
+                        } else {
+                            UpdateState::UpToDate {
+                                latest: release.tag,
+                            }
+                        }
+                    }
+                    Err(err) => UpdateState::Failed(err),
+                };
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.update_rx = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_state = UpdateState::Failed(
+                    "the update check stopped unexpectedly".into(),
+                );
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -189,6 +271,8 @@ impl App {
             }
             ctx.request_repaint();
         }
+
+        self.poll_update_check(ctx);
 
         // Engine events arrive on their own schedule, in a background task, and
         // nothing else may be happening on screen to wake the interface. Without

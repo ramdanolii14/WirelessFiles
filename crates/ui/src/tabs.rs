@@ -556,6 +556,66 @@ impl App {
                      AES-256-GCM with keys from X25519 and HKDF. The six digit safety code \
                      lets you confirm the connection by eye.",
                 );
+                ui.add_space(8.0);
+                ui.label(RichText::new("Updates").strong());
+                ui.add_space(2.0);
+                let current = env!("CARGO_PKG_VERSION");
+                let update = self.update_state.clone();
+                match update {
+                    crate::app::UpdateState::Idle => {
+                        note(ui, "Check GitHub for the latest official release.");
+                    }
+                    crate::app::UpdateState::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Spinner::new()
+                                    .size(16.0)
+                                    .color(Palette::accent()),
+                            );
+                            note(ui, "Checking GitHub for the latest release.");
+                        });
+                    }
+                    crate::app::UpdateState::UpToDate { latest } => {
+                        note(
+                            ui,
+                            &format!(
+                                "You are up to date. This app is v{current}; latest release is {latest}."
+                            ),
+                        );
+                    }
+                    crate::app::UpdateState::Available { latest, url } => {
+                        ui.label(
+                            RichText::new(format!("Update available: {latest}"))
+                                .strong()
+                                .color(Palette::accent()),
+                        );
+                        note(
+                            ui,
+                            &format!(
+                                "This app is v{current}. Download the newer release from GitHub."
+                            ),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if secondary_button(ui, "Copy release link", true) {
+                                ui.ctx().copy_text(url.clone());
+                                self.status("Release link copied", false);
+                            }
+                        });
+                        note(ui, &url);
+                    }
+                    crate::app::UpdateState::Failed(err) => {
+                        ui.label(
+                            RichText::new(format!("Could not check for updates: {err}"))
+                                .color(Palette::warn())
+                                .size(12.5),
+                        );
+                    }
+                }
+                ui.add_space(4.0);
+                let checking = matches!(self.update_state, crate::app::UpdateState::Checking);
+                if secondary_button(ui, "Check for updates", !checking) {
+                    self.start_update_check();
+                }
             });
         });
     }
