@@ -8,10 +8,11 @@ plugins {
 //   storePassword=...
 //   keyAlias=...
 //   keyPassword=...
-// Set WIRELESSFILES_SIGNING_PROPERTIES to override the location. Without the
-// file Gradle still builds the release variant, but produces an unsigned APK.
+// The default lives under Documents/WirelessFiles; set
+// WIRELESSFILES_SIGNING_PROPERTIES to override the location. Without the file
+// Gradle still builds the release variant, but produces an unsigned APK.
 def signingPropertiesPath = System.getenv("WIRELESSFILES_SIGNING_PROPERTIES")
-        ?: "${System.properties['user.home']}/.config/wirelessfiles/android-release.properties"
+        ?: "${System.properties['user.home']}/Documents/WirelessFiles/android-release.properties"
 def signingPropertiesFile = file(signingPropertiesPath)
 def signingProperties = new Properties()
 def hasReleaseSigning = signingPropertiesFile.exists()
