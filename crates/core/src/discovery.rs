@@ -10,7 +10,7 @@
 //! `nc -ul 47824`.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -19,6 +19,15 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
 use crate::DISCOVERY_PORT;
+
+/// Multicast group used for local same-machine discovery.
+///
+/// Broadcast packets are not looped back to the sending host on Linux, and a
+/// plain unicast to 127.0.0.1 is load-balanced across `SO_REUSEPORT` sockets,
+/// so only one of two instances on the same computer would see it. Multicast
+/// with loop enabled reaches every joined socket, which makes testing two
+/// windows on one desktop reliable. LAN discovery still uses broadcast.
+const DISCOVERY_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 24);
 
 /// Beacon payload. Kept small, around 200 bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +143,16 @@ pub async fn listen(mut shutdown: watch::Receiver<bool>, events: mpsc::Sender<Pe
             return;
         }
     };
+    if let Err(err) = socket.join_multicast_v4(&DISCOVERY_GROUP, &Ipv4Addr::LOCALHOST) {
+        tracing::debug!("cannot join the loopback discovery group: {err}");
+    }
+    let socket = match socket.into_udp() {
+        Ok(socket) => socket,
+        Err(err) => {
+            tracing::warn!("discovery listener unavailable: {err}");
+            return;
+        }
+    };
     let mut buf = [0u8; 2048];
     loop {
         tokio::select! {
@@ -160,26 +179,24 @@ pub async fn listen(mut shutdown: watch::Receiver<bool>, events: mpsc::Sender<Pe
 }
 
 /// Run the broadcaster for a hosted room until shutdown.
-pub async fn announce(
-    beacon: Beacon,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let socket = match UdpSocket::bind(("0.0.0.0", 0)).await {
+///
+/// The beacon goes to the limited broadcast address and to every LAN
+/// interface's directed broadcast address. Sending only to 255.255.255.255
+/// lets the routing table choose one interface, which is the wrong one on a
+/// machine with a VPN, a second NIC, or no default route. Directed broadcasts
+/// reach the client on each attached network.
+pub async fn announce(beacon: Beacon, mut shutdown: watch::Receiver<bool>) {
+    let socket = match open_broadcast_socket() {
         Ok(socket) => socket,
         Err(err) => {
             tracing::warn!("cannot open the discovery socket: {err}");
             return;
         }
     };
-    if let Err(err) = socket.set_broadcast(true) {
-        tracing::warn!("cannot enable broadcast: {err}");
-        return;
-    }
     let payload = match serde_json::to_vec(&beacon) {
         Ok(payload) => payload,
         Err(_) => return,
     };
-    let target = SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT));
     let mut ticker = tokio::time::interval(Duration::from_millis(1200));
     loop {
         tokio::select! {
@@ -189,16 +206,99 @@ pub async fn announce(
                 }
             }
             _ = ticker.tick() => {
-                let _ = socket.send_to(&payload, target).await;
-                if let Ok(local) = SocketAddr::from(([127, 0, 0, 1], DISCOVERY_PORT)).to_string().parse::<SocketAddr>() {
-                    let _ = socket.send_to(&payload, local).await;
+                let mut targets = vec![SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT))];
+                for broadcast in lan_broadcasts() {
+                    targets.push(SocketAddr::from((broadcast, DISCOVERY_PORT)));
+                }
+                // Loopback multicast reaches every instance on this computer,
+                // including one sharing the same UDP port via SO_REUSEPORT.
+                targets.push(SocketAddr::from((DISCOVERY_GROUP, DISCOVERY_PORT)));
+                targets.push(SocketAddr::from(([127, 0, 0, 1], DISCOVERY_PORT)));
+                targets.sort();
+                targets.dedup();
+                for target in targets {
+                    if let Err(err) = socket.send_to(&payload, target).await {
+                        tracing::debug!("discovery send to {target} failed: {err}");
+                    }
                 }
             }
         }
     }
 }
 
-fn bind_shared(port: u16) -> Result<UdpSocket> {
+/// The directed broadcast address of each active IPv4 LAN interface.
+fn lan_broadcasts() -> Vec<Ipv4Addr> {
+    let mut broadcasts = Vec::new();
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => {
+            for interface in interfaces {
+                if interface.is_loopback()
+                    || interface.is_link_local()
+                    || interface.is_p2p()
+                    || !interface.is_oper_up()
+                {
+                    continue;
+                }
+                if let if_addrs::IfAddr::V4(v4) = interface.addr {
+                    if let Some(broadcast) = v4.broadcast {
+                        if !broadcast.is_unspecified()
+                            && broadcast != Ipv4Addr::BROADCAST
+                            && !broadcast.is_loopback()
+                        {
+                            broadcasts.push(broadcast);
+                        }
+                    }
+                }
+            }
+        }
+        Err(err) => tracing::debug!("cannot list network interfaces: {err}"),
+    }
+    broadcasts.sort();
+    broadcasts.dedup();
+    broadcasts
+}
+
+/// Open the socket used to send beacons.
+///
+/// Broadcast is enabled for LAN announcements, and multicast is pinned to the
+/// loopback interface so the same-host copy never leaves the machine.
+fn open_broadcast_socket() -> Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .context("cannot create the discovery socket")?;
+    socket
+        .set_broadcast(true)
+        .context("cannot enable broadcast")?;
+    let _ = socket.set_multicast_loop_v4(true);
+    let _ = socket.set_multicast_ttl_v4(1);
+    let _ = socket.set_multicast_if_v4(&Ipv4Addr::LOCALHOST);
+    let addr: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 0));
+    socket
+        .bind(&addr.into())
+        .context("cannot bind the discovery socket")?;
+    socket
+        .set_nonblocking(true)
+        .context("cannot set the socket non blocking")?;
+    UdpSocket::from_std(socket.into()).context("cannot wrap the discovery socket")
+}
+
+/// The bound discovery socket, kept as a `socket2::Socket` long enough to join
+/// the multicast group before converting to a Tokio socket.
+struct BoundListener {
+    socket: socket2::Socket,
+}
+
+impl BoundListener {
+    fn join_multicast_v4(&self, group: &Ipv4Addr, interface: &Ipv4Addr) -> std::io::Result<()> {
+        self.socket.join_multicast_v4(group, interface)
+    }
+
+    fn into_udp(self) -> Result<UdpSocket> {
+        UdpSocket::from_std(self.socket.into()).context("cannot wrap the discovery socket")
+    }
+}
+
+fn bind_shared(port: u16) -> Result<BoundListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("cannot create the discovery socket")?;
@@ -216,7 +316,7 @@ fn bind_shared(port: u16) -> Result<UdpSocket> {
     socket
         .set_nonblocking(true)
         .context("cannot set the socket non blocking")?;
-    UdpSocket::from_std(socket.into()).context("cannot wrap the discovery socket")
+    Ok(BoundListener { socket })
 }
 
 #[cfg(test)]

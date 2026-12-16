@@ -129,9 +129,11 @@ scripts           build and install helpers
   may have been closed, or the port does not match. Use the exact address and
   port shown on the host screen, for example `192.168.1.10:47823`. Picking a
   device from the discovered list fills in both.
-- **Different network**: discovery uses a UDP broadcast, which many guest and
-  corporate networks block. Entering the address by hand still works as long as
-  both devices can reach each other.
+- **Different network**: discovery uses a UDP broadcast on every active IPv4
+  interface, which many guest and corporate networks block. Two instances on the
+  same computer also find each other through a loopback multicast group.
+  Entering the address by hand still works as long as both devices can reach
+  each other.
 - **Firewall**: the host listens on TCP 47823 and broadcasts on UDP 47824. Allow
   both, or change the host port in Settings.
 

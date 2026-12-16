@@ -457,3 +457,30 @@ async fn closed_room_stops_accepting_and_can_reopen() {
 
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_finds_a_hosted_room_on_the_same_machine() {
+    let work = temp_dir("discovery");
+    let inbox = work.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+
+    let mut host = node("discovery-host", 49381, &inbox, false);
+    let mut guest = node("discovery-guest", 49382, &work.join("guest"), false);
+
+    host.engine.send(Command::Host {
+        pin: "998877".into(),
+        encrypted: true,
+    });
+    assert!(wait_for(&mut host, |e| matches!(e, Event::RoomOpened(_)))
+        .await
+        .is_some(), "host did not open a room");
+
+    let found = wait_for(&mut guest, |e| match e {
+        Event::Peers(peers) => peers.iter().any(|peer| {
+            peer.name == "discovery-host" && peer.port == 49381 && peer.encrypted
+        }),
+        _ => false,
+    })
+    .await;
+    assert!(found.is_some(), "guest did not discover the hosted room");
+}
