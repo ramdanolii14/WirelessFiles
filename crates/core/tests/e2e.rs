@@ -521,10 +521,6 @@ async fn auto_accept_receives_without_offer_prompt() {
     );
 
     let saved = inbox.join("auto.bin");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !saved.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
     assert_eq!(std::fs::read(&saved).unwrap(), vec![5u8; 4096]);
 
     let _ = std::fs::remove_dir_all(&work);

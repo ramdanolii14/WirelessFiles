@@ -740,6 +740,11 @@ async fn append(path: &Path, bytes: &[u8]) -> Result<()> {
         .await
         .with_context(|| format!("failed to open {} for writing", path.display()))?;
     file.write_all(bytes).await?;
+    // Tokio's file write buffers into a background blocking task and returns
+    // once the bytes are copied, before the operating system write completes.
+    // Flush waits for that task, so a completion event never reports a file
+    // that is still zero bytes on disk.
+    file.flush().await?;
     Ok(())
 }
 
