@@ -517,10 +517,7 @@ impl App {
                 });
                 ui.add_space(6.0);
                 if secondary_button(ui, "Generate a new identity", true) {
-                    match self.config.rotate_identity() {
-                        Ok(()) => self.status("New identity generated", false),
-                        Err(err) => self.status(format!("Could not rotate identity: {err}"), true),
-                    }
+                    self.rotate_identity();
                 }
             });
 

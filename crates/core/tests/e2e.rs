@@ -40,10 +40,20 @@ struct Node {
 }
 
 fn node(name: &str, port: u16, download: &Path, auto_accept: bool) -> Node {
+    node_with_identity(name, port, download, auto_accept, Identity::generate())
+}
+
+fn node_with_identity(
+    name: &str,
+    port: u16,
+    download: &Path,
+    auto_accept: bool,
+    identity: Identity,
+) -> Node {
     let (tx, rx) = mpsc::unbounded_channel();
     let engine = Engine::start(
         settings(name, port, auto_accept),
-        Identity::generate(),
+        identity,
         download.to_path_buf(),
         tx,
     )
@@ -568,6 +578,237 @@ async fn updated_auto_accept_applies_without_restart() {
     assert!(finished, "live auto accept transfer did not finish");
     assert!(!saw_offer, "live update still showed the accept prompt");
     assert_eq!(std::fs::read(inbox.join("live.bin")).unwrap(), vec![9u8; 2048]);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_key_matches_each_devices_public_key() {
+    let work = temp_dir("peerkey");
+    let inbox = work.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+
+    let host_identity = Identity::generate();
+    let guest_identity = Identity::generate();
+    let host_public = host_identity.public_base64();
+    let guest_public = guest_identity.public_base64();
+
+    let mut host = node_with_identity("host", 49411, &inbox, true, host_identity);
+    let mut guest = node_with_identity(
+        "guest",
+        49412,
+        &work.join("guest"),
+        false,
+        guest_identity,
+    );
+
+    host.engine.send(Command::Host {
+        pin: "112233".into(),
+        encrypted: true,
+    });
+    let room = match wait_for(&mut host, |e| matches!(e, Event::RoomOpened(_))).await {
+        Some(Event::RoomOpened(room)) => room,
+        other => panic!("host did not open a room: {other:?}"),
+    };
+
+    guest.engine.send(Command::Join {
+        addr: format!("127.0.0.1:{}", room.port),
+        pin: "112233".into(),
+    });
+
+    let view = match wait_for(&mut guest, |e| matches!(e, Event::SessionEstablished(_))).await {
+        Some(Event::SessionEstablished(view)) => view,
+        other => panic!("guest did not connect: {other:?}"),
+    };
+    assert_eq!(
+        view.peer_id, host_public,
+        "the guest must see the host's public key exactly as Settings shows it"
+    );
+
+    let view = match wait_for(&mut host, |e| matches!(e, Event::SessionEstablished(_))).await {
+        Some(Event::SessionEstablished(view)) => view,
+        other => panic!("host did not connect: {other:?}"),
+    };
+    assert_eq!(
+        view.peer_id, guest_public,
+        "the host must see the guest's public key exactly as Settings shows it"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotated_identity_is_used_by_the_next_connection() {
+    let work = temp_dir("rotate");
+    let inbox = work.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+
+    let mut host = node("host", 49413, &inbox, true);
+    let mut guest = node("guest", 49414, &work.join("guest"), false);
+
+    host.engine.send(Command::Host {
+        pin: "445566".into(),
+        encrypted: true,
+    });
+    let room = match wait_for(&mut host, |e| matches!(e, Event::RoomOpened(_))).await {
+        Some(Event::RoomOpened(room)) => room,
+        other => panic!("host did not open a room: {other:?}"),
+    };
+
+    let replacement = Identity::generate();
+    let expected = replacement.public_base64();
+    host.engine.send(Command::UpdateIdentity {
+        secret: replacement.secret_base64(),
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    guest.engine.send(Command::Join {
+        addr: format!("127.0.0.1:{}", room.port),
+        pin: "445566".into(),
+    });
+    let view = match wait_for(&mut guest, |e| matches!(e, Event::SessionEstablished(_))).await {
+        Some(Event::SessionEstablished(view)) => view,
+        other => panic!("guest did not connect: {other:?}"),
+    };
+    assert_eq!(
+        view.peer_id, expected,
+        "the new connection must use the rotated identity"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnecting_keeps_the_new_session() {
+    let work = temp_dir("reconnect");
+    let inbox = work.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let source = write_file(&work, "after-reconnect.bin", &[3u8; 4096]);
+
+    let mut host = node("host", 49415, &inbox, true);
+    let mut guest = node("guest", 49416, &work.join("guest"), false);
+
+    host.engine.send(Command::Host {
+        pin: "778899".into(),
+        encrypted: true,
+    });
+    let room = match wait_for(&mut host, |e| matches!(e, Event::RoomOpened(_))).await {
+        Some(Event::RoomOpened(room)) => room,
+        other => panic!("host did not open a room: {other:?}"),
+    };
+    let target = format!("127.0.0.1:{}", room.port);
+
+    for attempt in 0..3 {
+        guest.engine.send(Command::Join {
+            addr: target.clone(),
+            pin: "778899".into(),
+        });
+        let view = wait_for(&mut guest, |e| matches!(e, Event::SessionEstablished(_))).await;
+        assert!(
+            matches!(view, Some(Event::SessionEstablished(_))),
+            "guest did not connect on attempt {attempt}: {view:?}"
+        );
+        wait_for(&mut host, |e| matches!(e, Event::SessionEstablished(_)))
+            .await
+            .expect("host did not adopt the session");
+
+        // A stale closed event from the previous connection must never arrive
+        // after the new session is established and clear it from the UI.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        while let Ok(event) = guest.events.try_recv() {
+            if matches!(event, Event::SessionClosed(_)) {
+                panic!("a stale closed event arrived on attempt {attempt}");
+            }
+        }
+        while let Ok(event) = host.events.try_recv() {
+            if matches!(event, Event::SessionClosed(_)) {
+                panic!("the host got a stale closed event on attempt {attempt}");
+            }
+        }
+
+        guest.engine.send(Command::Disconnect);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The final reconnect must be a fully usable session.
+    guest.engine.send(Command::Join {
+        addr: target,
+        pin: "778899".into(),
+    });
+    wait_for(&mut guest, |e| matches!(e, Event::SessionEstablished(_)))
+        .await
+        .expect("guest did not connect");
+    wait_for(&mut host, |e| matches!(e, Event::SessionEstablished(_)))
+        .await
+        .expect("host did not connect");
+    guest.engine.send(Command::Offer(vec![source]));
+    wait_for(&mut host, |e| matches!(e, Event::TransferDone { .. }))
+        .await
+        .expect("the reconnected transfer did not finish");
+    assert_eq!(
+        std::fs::read(inbox.join("after-reconnect.bin")).unwrap(),
+        vec![3u8; 4096]
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_multi_chunk_transfer_completes_with_final_progress() {
+    let work = temp_dir("large");
+    let inbox = work.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+
+    let size = 3 * 256 * 1024 + 12_345;
+    let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let source = write_file(&work, "large.bin", &payload);
+
+    let mut host = node("host", 49417, &inbox, true);
+    let mut guest = node("guest", 49418, &work.join("guest"), false);
+    connect(&mut host, &mut guest, "424242", true).await;
+
+    guest.engine.send(Command::Offer(vec![source]));
+
+    let mut last_done = 0u64;
+    let mut saw_final = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut finished = false;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, guest.events.recv()).await {
+            Ok(Some(Event::Progress(progress))) => {
+                if progress.direction == wirelessfiles_core::proto::Direction::Sending {
+                    assert!(
+                        progress.done >= last_done,
+                        "progress went backwards: {} after {}",
+                        progress.done,
+                        last_done
+                    );
+                    last_done = progress.done;
+                    if progress.done == progress.total {
+                        saw_final = true;
+                    }
+                }
+            }
+            Ok(Some(Event::TransferDone { .. })) => {
+                finished = true;
+                break;
+            }
+            Ok(Some(Event::Error(reason))) => panic!("transfer failed: {reason}"),
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(finished, "large transfer did not finish in time");
+    assert!(saw_final, "the final progress event with done == total was missing");
+    assert_eq!(last_done, size as u64);
+
+    wait_for(&mut host, |e| matches!(e, Event::TransferDone { .. }))
+        .await
+        .expect("receiver did not report completion");
+    let saved = inbox.join("large.bin");
+    assert_eq!(std::fs::read(&saved).unwrap(), payload);
 
     let _ = std::fs::remove_dir_all(&work);
 }

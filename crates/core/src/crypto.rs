@@ -65,7 +65,7 @@ impl Identity {
     }
 
     pub fn public_base64(&self) -> String {
-        B64.encode(self.public_bytes())
+        public_key_base64(&self.public_bytes())
     }
 
     pub fn public_bytes(&self) -> [u8; 32] {
@@ -90,6 +90,12 @@ impl Identity {
     pub fn agree_ephemeral(&self, remote: &[u8; 32]) -> [u8; 32] {
         self.agree_static(remote)
     }
+}
+
+/// Encode a public key the same way everywhere, so the key shown for a peer
+/// matches the public key shown in the other device's settings.
+pub fn public_key_base64(bytes: &[u8; 32]) -> String {
+    B64.encode(bytes)
 }
 
 /// Per connection ephemeral key pair.

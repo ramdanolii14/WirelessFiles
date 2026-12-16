@@ -384,6 +384,20 @@ impl App {
         });
     }
 
+    /// Generate a new long term identity, save it, and hand it to the running
+    /// engine so the next connection uses the key shown in Settings.
+    pub(crate) fn rotate_identity(&mut self) {
+        match self.config.rotate_identity() {
+            Ok(()) => {
+                self.engine.send(Command::UpdateIdentity {
+                    secret: self.config.identity.secret_base64(),
+                });
+                self.status("New identity generated", false);
+            }
+            Err(err) => self.status(format!("Could not rotate identity: {err}"), true),
+        }
+    }
+
     pub(crate) fn save_settings(&mut self) {
         let port = self.edit_port.trim().parse::<u16>().unwrap_or(0);
         self.config.settings.device_name = self.edit_name.trim().to_string();

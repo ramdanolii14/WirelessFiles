@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -19,8 +19,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::codec::{is_peer_disconnect, FrameReader, FrameWriter, Message};
 use crate::crypto::{
-    derive_session_key, directional_keys, proof, short_auth_string, transcript_hash, verify_proof,
-    Cipher, Ephemeral, Identity,
+    derive_session_key, directional_keys, proof, public_key_base64, short_auth_string,
+    transcript_hash, verify_proof, Cipher, Ephemeral, Identity,
 };
 use crate::proto::{Direction, FileMeta, Frame, Role, CHUNK_SIZE, PROTOCOL_VERSION};
 use crate::DEFAULT_PORT;
@@ -204,7 +204,7 @@ where
         reader,
         writer,
         peer_name,
-        peer_id: hex::encode(peer_id),
+        peer_id: public_key_base64(&peer_id),
         encrypted,
         sas,
     })
@@ -302,7 +302,7 @@ where
         reader,
         writer,
         peer_name,
-        peer_id: hex::encode(peer_id),
+        peer_id: public_key_base64(&peer_id),
         encrypted,
         sas,
     })
@@ -471,7 +471,7 @@ pub async fn run_session(
                     Message::Frame(Frame::FileBegin { transfer, file }) => {
                         if let Some(pending) = incoming.as_mut() {
                             if pending.transfer == transfer {
-                                if let Err(err) = pending.begin(file) {
+                                if let Err(err) = pending.begin(file).await {
                                     let _ = events.send(SessionEvent::Failed { reason: err.to_string() }).await;
                                     break;
                                 }
@@ -480,7 +480,7 @@ pub async fn run_session(
                     }
                     Message::Frame(Frame::FileEnd { transfer, digest }) => {
                         let done = match incoming.as_mut() {
-                            Some(pending) if pending.transfer == transfer => pending.finish_file(digest),
+                            Some(pending) if pending.transfer == transfer => pending.finish_file(digest).await,
                             _ => continue,
                         };
                         match done {
@@ -521,9 +521,10 @@ pub async fn run_session(
                             None => continue,
                         };
                         match update {
-                            Ok(event) => {
+                            Ok(Some(event)) => {
                                 let _ = events.send(event).await;
                             }
+                            Ok(None) => {}
                             Err(err) => {
                                 let _ = events.send(SessionEvent::Failed { reason: err.to_string() }).await;
                                 break;
@@ -555,6 +556,7 @@ fn spawn_sender(
         let mut done: u64 = 0;
         let files_total = jobs.len() as u32;
         let started = Instant::now();
+        let mut last_progress: Option<Instant> = None;
 
         for (files_done, job) in (0u32..).zip(jobs.iter()) {
             if out_tx
@@ -600,19 +602,26 @@ fn spawn_sender(
                     return;
                 }
                 done += n as u64;
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                let _ = events
-                    .send(SessionEvent::Progress {
-                        transfer,
-                        direction: Direction::Sending,
-                        name: job.meta.name.clone(),
-                        done,
-                        total,
-                        bytes_per_sec: done as f64 / elapsed,
-                        files_done,
-                        files_total,
-                    })
-                    .await;
+                let now = Instant::now();
+                let due = last_progress
+                    .map(|last| now.duration_since(last) >= Duration::from_millis(60))
+                    .unwrap_or(true);
+                if due || done == total {
+                    last_progress = Some(now);
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    let _ = events
+                        .send(SessionEvent::Progress {
+                            transfer,
+                            direction: Direction::Sending,
+                            name: job.meta.name.clone(),
+                            done,
+                            total,
+                            bytes_per_sec: done as f64 / elapsed,
+                            files_done,
+                            files_total,
+                        })
+                        .await;
+                }
             }
             let digest = *hasher.finalize().as_bytes();
             if out_tx
@@ -646,10 +655,12 @@ struct Incoming {
     total_bytes: u64,
     files_done: u32,
     started: Instant,
+    last_progress: Option<Instant>,
 }
 
 struct OpenFile {
     path: PathBuf,
+    file: tokio::fs::File,
     hasher: blake3::Hasher,
     written: u64,
     size: u64,
@@ -669,17 +680,42 @@ impl Incoming {
             total_bytes,
             files_done: 0,
             started: Instant::now(),
+            last_progress: None,
         }
     }
 
-    fn begin(&mut self, meta: FileMeta) -> Result<()> {
+    async fn begin(&mut self, meta: FileMeta) -> Result<()> {
         if self.current.is_some() {
             bail!("a file is already open in this transfer");
         }
-        std::fs::create_dir_all(&self.dir).ok();
-        let path = unique_path(&self.dir, &meta.name);
+        tokio::fs::create_dir_all(&self.dir).await.ok();
+        // Keep the file handle open for the whole file. Opening and flushing on
+        // every chunk made slow storage, especially a phone's shared storage,
+        // fall behind the network and made transfers stutter.
+        let mut path = unique_path(&self.dir, &meta.name);
+        let file = loop {
+            match tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .await
+            {
+                Ok(file) => break file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    path = unique_path(&self.dir, &meta.name);
+                    if path == self.dir.join(&meta.name) {
+                        bail!("cannot create a unique file for {}", meta.name);
+                    }
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to create {}", path.display()));
+                }
+            }
+        };
         self.current = Some(OpenFile {
             path,
+            file,
             hasher: blake3::Hasher::new(),
             written: 0,
             size: meta.size,
@@ -688,17 +724,27 @@ impl Incoming {
         Ok(())
     }
 
-    async fn chunk(&mut self, bytes: &[u8]) -> Result<SessionEvent> {
+    async fn chunk(&mut self, bytes: &[u8]) -> Result<Option<SessionEvent>> {
+        use tokio::io::AsyncWriteExt;
         let file = self
             .current
             .as_mut()
             .ok_or_else(|| anyhow!("received data with no open file"))?;
         file.hasher.update(bytes);
         file.written += bytes.len() as u64;
-        append(&file.path, bytes).await?;
+        file.file.write_all(bytes).await?;
         self.done_bytes += bytes.len() as u64;
+        let now = Instant::now();
+        let due = self
+            .last_progress
+            .map(|last| now.duration_since(last) >= Duration::from_millis(60))
+            .unwrap_or(true);
+        if !due && self.done_bytes < self.total_bytes {
+            return Ok(None);
+        }
+        self.last_progress = Some(now);
         let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
-        Ok(SessionEvent::Progress {
+        Ok(Some(SessionEvent::Progress {
             transfer: self.transfer,
             direction: Direction::Receiving,
             name: file.name.clone(),
@@ -707,31 +753,41 @@ impl Incoming {
             bytes_per_sec: self.done_bytes as f64 / elapsed,
             files_done: self.files_done,
             files_total: self.metas.len() as u32,
-        })
+        }))
     }
 
     /// Finish the current file. Returns the completed summary when the whole
     /// transfer is done, or `None` when more files follow.
-    fn finish_file(&mut self, digest: [u8; 32]) -> Result<Option<(u32, PathBuf)>> {
+    async fn finish_file(&mut self, digest: [u8; 32]) -> Result<Option<(u32, PathBuf)>> {
+        use tokio::io::AsyncWriteExt;
         let file = self
             .current
             .take()
             .ok_or_else(|| anyhow!("transfer ended with no open file"))?;
-        if *file.hasher.finalize().as_bytes() != digest {
-            let _ = std::fs::remove_file(&file.path);
-            bail!(
-                "checksum mismatch on {}: the file was corrupted or tampered with",
-                file.name
-            );
+        let OpenFile {
+            path,
+            mut file,
+            hasher,
+            written,
+            size,
+            name,
+        } = file;
+        // Tokio's file write copies bytes into a background task and returns
+        // before the operating system write finishes. Flush waits for that task,
+        // and closing drops the handle, so the completed event never reports a
+        // file that is still empty on disk.
+        if let Err(err) = file.flush().await {
+            let _ = std::fs::remove_file(&path);
+            return Err(err).with_context(|| format!("failed to flush {name}"));
         }
-        if file.written != file.size {
-            let _ = std::fs::remove_file(&file.path);
-            bail!(
-                "size mismatch on {}: expected {} bytes, got {}",
-                file.name,
-                file.size,
-                file.written
-            );
+        drop(file);
+        if *hasher.finalize().as_bytes() != digest {
+            let _ = std::fs::remove_file(&path);
+            bail!("checksum mismatch on {name}: the file was corrupted or tampered with");
+        }
+        if written != size {
+            let _ = std::fs::remove_file(&path);
+            bail!("size mismatch on {name}: expected {size} bytes, got {written}");
         }
         self.files_done += 1;
         self.remaining = self.remaining.saturating_sub(1);
@@ -741,23 +797,6 @@ impl Incoming {
             Ok(None)
         }
     }
-}
-
-async fn append(path: &Path, bytes: &[u8]) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await
-        .with_context(|| format!("failed to open {} for writing", path.display()))?;
-    file.write_all(bytes).await?;
-    // Tokio's file write buffers into a background blocking task and returns
-    // once the bytes are copied, before the operating system write completes.
-    // Flush waits for that task, so a completion event never reports a file
-    // that is still zero bytes on disk.
-    file.flush().await?;
-    Ok(())
 }
 
 /// Return a path in `dir` that does not collide with an existing file.

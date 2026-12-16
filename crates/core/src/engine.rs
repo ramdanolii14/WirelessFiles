@@ -13,6 +13,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -133,7 +134,14 @@ pub enum Command {
         auto_accept: bool,
         download_dir: PathBuf,
     },
+    /// Use a new long term identity for future connections.
+    UpdateIdentity { secret: String },
     Shutdown,
+}
+
+enum JoinOutcome {
+    Connected { id: u64, handshake: Box<Handshake> },
+    Failed { id: u64, error: String },
 }
 
 /// Shared flag that stops the currently hosted room.
@@ -235,8 +243,19 @@ struct State {
     download_dir: PathBuf,
     events: mpsc::UnboundedSender<Event>,
     session_tx: Option<mpsc::Sender<SessionCommand>>,
+    /// Bumped whenever the current session changes, so events from a closed
+    /// session can never land on top of a newer connection.
+    session_gen: Arc<AtomicU64>,
+    /// The in flight join attempt, if any. Joining runs in its own task so the
+    /// engine can still handle Cancel, room commands and discovery meanwhile.
+    join_task: Option<tokio::task::JoinHandle<()>>,
+    join_id: u64,
     room: Option<RoomView>,
     room_stop: Option<watch::Sender<bool>>,
+    /// Live configuration for connections accepted by the current room.
+    room_cfg: Option<watch::Sender<SessionConfig>>,
+    room_task: Option<tokio::task::JoinHandle<()>>,
+    room_id: u64,
     discovery_stop: Option<watch::Sender<bool>>,
     discovery: Discovery,
 }
@@ -260,20 +279,44 @@ impl State {
         if let Some(tx) = self.session_tx.take() {
             let _ = tx.try_send(SessionCommand::Close);
         }
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
         if had_session {
             self.emit(Event::SessionClosed(reason.to_string()));
         }
     }
 
-    fn close_room(&mut self) {
+    async fn close_room(&mut self) {
         let had_room = self.room.is_some();
+        self.room_cfg = None;
         if let Some(stop) = self.room_stop.take() {
             let _ = stop.send(true);
+        }
+        if let Some(task) = self.room_task.take() {
+            // Wait until the listener is actually dropped before allowing the
+            // next room to bind the same port.
+            task.abort();
+            let _ = task.await;
         }
         self.room = None;
         self.discovery.set_self_room("");
         if had_room {
             self.emit(Event::RoomClosed);
+        }
+    }
+
+    fn cancel_join(&mut self) {
+        self.join_id = self.join_id.wrapping_add(1);
+        if let Some(task) = self.join_task.take() {
+            task.abort();
+        }
+    }
+
+    fn apply_identity(&mut self, secret: &str) {
+        if let Ok(identity) = Identity::from_base64(secret) {
+            self.identity = identity;
+            if let Some(tx) = &self.room_cfg {
+                let _ = tx.send(self.session_config());
+            }
         }
     }
 
@@ -295,10 +338,17 @@ impl State {
     /// Adopt a handshake that the accept loop completed.
     fn adopt_host_session(&mut self, handshake: Handshake) {
         self.close_session("another device connected");
+        let generation = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(32);
         let (event_tx, event_rx) = mpsc::channel::<SessionEvent>(128);
         let events = self.events.clone();
-        tokio::spawn(forward_events(SessionRole::Host, event_rx, events));
+        tokio::spawn(forward_events(
+            SessionRole::Host,
+            generation,
+            self.session_gen.clone(),
+            event_rx,
+            events,
+        ));
         let cfg = self.session_config();
         tokio::spawn(async move {
             run_session(Role::Server, handshake, cfg, cmd_rx, event_tx).await;
@@ -307,10 +357,17 @@ impl State {
     }
 
     fn adopt_guest_session(&mut self, handshake: Handshake) {
+        let generation = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(32);
         let (event_tx, event_rx) = mpsc::channel::<SessionEvent>(128);
         let events = self.events.clone();
-        tokio::spawn(forward_events(SessionRole::Guest, event_rx, events));
+        tokio::spawn(forward_events(
+            SessionRole::Guest,
+            generation,
+            self.session_gen.clone(),
+            event_rx,
+            events,
+        ));
         let cfg = self.session_config();
         tokio::spawn(async move {
             run_session(Role::Client, handshake, cfg, cmd_rx, event_tx).await;
@@ -337,13 +394,20 @@ async fn run(
         download_dir,
         events,
         session_tx: None,
+        session_gen: Arc::new(AtomicU64::new(0)),
+        join_task: None,
+        join_id: 0,
         room: None,
         room_stop: None,
+        room_cfg: None,
+        room_task: None,
+        room_id: 0,
         discovery_stop: Some(discovery_stop),
         discovery: Discovery::new(),
     };
 
-    let (incoming_tx, mut incoming_rx) = mpsc::channel::<Handshake>(8);
+    let (incoming_tx, mut incoming_rx) = mpsc::channel::<(u64, Handshake)>(8);
+    let (join_tx, mut join_rx) = mpsc::unbounded_channel::<JoinOutcome>();
     let mut prune = tokio::time::interval(Duration::from_secs(3));
 
     loop {
@@ -355,13 +419,18 @@ async fn run(
                 };
                 match command {
                     Command::Host { pin, encrypted } => {
+                        state.cancel_join();
                         state.close_session("room restarted");
-                        state.close_room();
+                        state.close_room().await;
                         host_ctl.stop();
-                        match start_room(&mut state, &incoming_tx, pin, encrypted).await {
-                            Ok((stop, room)) => {
+                        state.room_id = state.room_id.wrapping_add(1);
+                        let room_id = state.room_id;
+                        match start_room(&mut state, &incoming_tx, room_id, pin, encrypted).await {
+                            Ok((stop, task, cfg_tx, room)) => {
                                 host_ctl.set(stop.clone());
                                 state.room_stop = Some(stop);
+                                state.room_task = Some(task);
+                                state.room_cfg = Some(cfg_tx);
                                 state.discovery.set_self_room(&room.pin);
                                 state.room = Some(room.clone());
                                 state.emit(Event::RoomOpened(room));
@@ -372,23 +441,39 @@ async fn run(
                     Command::StopHost => {
                         host_ctl.stop();
                         state.close_session("room closed");
-                        state.close_room();
+                        state.close_room().await;
                     }
                     Command::Join { addr, pin } => {
                         // Tell the interface a handshake is starting so it can
                         // show a loading state and refuse a second tap, instead
                         // of looking frozen during the connect and handshake.
                         state.emit(Event::Connecting(addr.clone()));
+                        state.cancel_join();
                         state.close_session("reconnecting");
-                        match join_room(&mut state, &addr, &pin).await {
-                            Ok(()) => {}
-                            Err(err) => {
-                                state.emit(Event::Connecting(String::new()));
-                                state.emit(Event::Error(format!("could not join: {err}")));
-                            }
-                        }
+                        let id = state.join_id;
+                        let cfg = state.session_config();
+                        let default_port = state.settings.port;
+                        let tx = join_tx.clone();
+                        let join_addr = addr.clone();
+                        state.join_task = Some(tokio::spawn(async move {
+                            let outcome = match join_room(cfg, default_port, &join_addr, &pin).await {
+                                Ok(handshake) => JoinOutcome::Connected {
+                                    id,
+                                    handshake: Box::new(handshake),
+                                },
+                                Err(err) => JoinOutcome::Failed {
+                                    id,
+                                    error: format!("{err:#}"),
+                                },
+                            };
+                            let _ = tx.send(outcome);
+                        }));
                     }
-                    Command::Disconnect => state.close_session("disconnected"),
+                    Command::Disconnect => {
+                        state.cancel_join();
+                        state.emit(Event::Connecting(String::new()));
+                        state.close_session("disconnected");
+                    }
                     Command::UpdateSettings {
                         device_name,
                         port,
@@ -401,6 +486,9 @@ async fn run(
                         }
                         state.settings.auto_accept = auto_accept;
                         state.download_dir = download_dir.clone();
+                        if let Some(tx) = &state.room_cfg {
+                            let _ = tx.send(state.session_config());
+                        }
                         if let Some(tx) = &state.session_tx {
                             let _ = tx
                                 .send(SessionCommand::UpdateConfig {
@@ -409,6 +497,9 @@ async fn run(
                                 })
                                 .await;
                         }
+                    }
+                    Command::UpdateIdentity { secret } => {
+                        state.apply_identity(&secret);
                     }
                     Command::Offer(paths) => {
                         match &state.session_tx {
@@ -432,8 +523,29 @@ async fn run(
                     Command::Shutdown => break,
                 }
             }
-            Some(handshake) = incoming_rx.recv() => {
-                state.adopt_host_session(handshake);
+            Some((room_id, handshake)) = incoming_rx.recv() => {
+                if room_id == state.room_id && state.room.is_some() {
+                    state.adopt_host_session(handshake);
+                }
+            }
+            Some(outcome) = join_rx.recv() => {
+                match outcome {
+                    JoinOutcome::Connected { id, handshake } => {
+                        if id == state.join_id {
+                            state.join_task = None;
+                            state.emit(Event::Connecting(String::new()));
+                            state.adopt_guest_session(*handshake);
+                        }
+                    }
+                    JoinOutcome::Failed { id, error } => {
+                        if id == state.join_id {
+                            state.join_task = None;
+                            state.join_id = state.join_id.wrapping_add(1);
+                            state.emit(Event::Connecting(String::new()));
+                            state.emit(Event::Error(format!("could not join: {error}")));
+                        }
+                    }
+                }
             }
             peer = peer_rx.recv() => {
                 if let Some(peer) = peer {
@@ -451,8 +563,9 @@ async fn run(
     }
 
     host_ctl.stop();
+    state.cancel_join();
     state.close_session("shutting down");
-    state.close_room();
+    state.close_room().await;
     if let Some(stop) = state.discovery_stop.take() {
         let _ = stop.send(true);
     }
@@ -460,10 +573,16 @@ async fn run(
 
 async fn start_room(
     state: &mut State,
-    incoming: &mpsc::Sender<Handshake>,
+    incoming: &mpsc::Sender<(u64, Handshake)>,
+    room_id: u64,
     pin: String,
     encrypted: bool,
-) -> Result<(watch::Sender<bool>, RoomView)> {
+) -> Result<(
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+    watch::Sender<SessionConfig>,
+    RoomView,
+)> {
     let pin = if pin.trim().is_empty() {
         generate_pin()
     } else {
@@ -487,11 +606,11 @@ async fn start_room(
     };
     tokio::spawn(announce(beacon, stop_rx.clone()));
 
-    let cfg = state.session_config();
+    let (cfg_tx, cfg_rx) = watch::channel(state.session_config());
     let mut accept_stop = stop_rx.clone();
     let incoming = incoming.clone();
     let accept_pin = pin.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             let accepted = tokio::select! {
                 _ = accept_stop.changed() => {
@@ -511,14 +630,14 @@ async fn start_room(
                 }
             };
             stream.set_nodelay(true).ok();
-            let cfg = cfg.clone();
+            let cfg = cfg_rx.borrow().clone();
             let pin = accept_pin.clone();
             let incoming = incoming.clone();
             tokio::spawn(async move {
                 match server_handshake(stream, &cfg, &pin, encrypted).await {
                     Ok(handshake) => {
                         tracing::info!("peer {peer_addr} authenticated");
-                        if incoming.send(handshake).await.is_err() {
+                        if incoming.send((room_id, handshake)).await.is_err() {
                             tracing::info!("engine is gone, dropping the connection");
                         }
                     }
@@ -530,6 +649,8 @@ async fn start_room(
 
     Ok((
         stop,
+        task,
+        cfg_tx,
         RoomView {
             address,
             port,
@@ -539,8 +660,13 @@ async fn start_room(
     ))
 }
 
-async fn join_room(state: &mut State, addr: &str, pin: &str) -> Result<()> {
-    let target = normalize_addr(addr, state.settings.port)?;
+async fn join_room(
+    cfg: SessionConfig,
+    default_port: u16,
+    addr: &str,
+    pin: &str,
+) -> Result<Handshake> {
+    let target = normalize_addr(addr, default_port)?;
     let resolved = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(&target))
         .await
         .map_err(|_| anyhow!("timed out resolving {target}"))?
@@ -549,15 +675,45 @@ async fn join_room(state: &mut State, addr: &str, pin: &str) -> Result<()> {
     // The host binds IPv4 by default, so prefer IPv4 and fall back to the rest.
     let mut candidates: Vec<SocketAddr> = resolved.collect();
     candidates.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+    candidates.dedup();
     if candidates.is_empty() {
         return Err(anyhow!("{target} did not resolve to any address"));
     }
 
+    let mut attempts = 0;
+    let mut last_error = None;
+    while attempts < 3 {
+        attempts += 1;
+        match join_attempt(&candidates, &target, &cfg, pin).await {
+            Ok(handshake) => return Ok(handshake),
+            Err(err) => {
+                // A wrong PIN or protocol mismatch will not improve on retry.
+                // A dropped first TCP connection or a sleeping phone's Wi-Fi
+                // often does, so try a couple more times before giving up.
+                let text = format!("{err:#}");
+                let fatal = text.contains("PIN does not match") || text.contains("protocol");
+                last_error = Some(err);
+                if fatal || attempts >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("cannot connect to {target}")))
+}
+
+async fn join_attempt(
+    candidates: &[SocketAddr],
+    target: &str,
+    cfg: &SessionConfig,
+    pin: &str,
+) -> Result<Handshake> {
     let mut last_error = None;
     let mut stream = None;
-    for candidate in &candidates {
+    for candidate in candidates {
         match tokio::time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(5),
             tokio::net::TcpStream::connect(candidate),
         )
         .await
@@ -570,38 +726,40 @@ async fn join_room(state: &mut State, addr: &str, pin: &str) -> Result<()> {
             Err(_) => last_error = Some(format!("timed out connecting to {candidate}")),
         }
     }
-    let stream = stream.ok_or_else(|| {
-        // Turn the raw socket error into something a person can act on. The most
-        // common failure by far is connection refused, which means either the
-        // other device is not hosting, or the address and port are not the ones
-        // its room screen shows.
-        let detail = last_error.unwrap_or_else(|| "no address worked".into());
-        let hint = if detail.contains("refused") {
-            "connection refused. Check that the room is still open on the other device, \
-             and that the address and port match the ones shown there, including the port \
-             after the colon."
-        } else if detail.contains("timed out") {
-            "the device did not answer. Check that both devices are on the same network \
-             and that its firewall allows this port."
-        } else {
-            "check the address and that both devices are on the same network."
-        };
-        anyhow!("cannot connect to {target}: {detail}. {hint}")
-    })?;
+    let stream = match stream {
+        Some(stream) => stream,
+        None => {
+            let detail = last_error.unwrap_or_else(|| "no address worked".into());
+            let hint = if detail.contains("refused") {
+                "connection refused. Check that the room is still open on the other device, \
+                 and that the address and port match the ones shown there, including the port \
+                 after the colon."
+            } else if detail.contains("timed out") {
+                "the device did not answer. Check that both devices are on the same network \
+                 and that its firewall allows this port."
+            } else {
+                "check the address and that both devices are on the same network."
+            };
+            return Err(anyhow!("cannot connect to {target}: {detail}. {hint}"));
+        }
+    };
     stream.set_nodelay(true).ok();
-
-    let cfg = state.session_config();
-    let handshake = client_handshake(stream, &cfg, pin).await?;
-    state.adopt_guest_session(handshake);
-    Ok(())
+    tokio::time::timeout(Duration::from_secs(10), client_handshake(stream, cfg, pin))
+        .await
+        .map_err(|_| anyhow!("timed out during the handshake with {target}"))?
 }
 
 async fn forward_events(
     role: SessionRole,
+    generation: u64,
+    current: Arc<AtomicU64>,
     mut rx: mpsc::Receiver<SessionEvent>,
     out: mpsc::UnboundedSender<Event>,
 ) {
     while let Some(event) = rx.recv().await {
+        if generation != current.load(Ordering::SeqCst) {
+            break;
+        }
         let mapped = match event {
             SessionEvent::Established {
                 peer,
