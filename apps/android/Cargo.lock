@@ -3710,7 +3710,7 @@ dependencies = [
 
 [[package]]
 name = "wirelessfiles-android"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -3725,7 +3725,7 @@ dependencies = [
 
 [[package]]
 name = "wirelessfiles-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3748,14 +3748,14 @@ dependencies = [
 
 [[package]]
 name = "wirelessfiles-icon"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "tiny-skia",
 ]
 
 [[package]]
 name = "wirelessfiles-ui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "eframe",

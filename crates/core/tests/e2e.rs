@@ -525,3 +525,49 @@ async fn auto_accept_receives_without_offer_prompt() {
 
     let _ = std::fs::remove_dir_all(&work);
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn updated_auto_accept_applies_without_restart() {
+    let work = temp_dir("autoaccept-update");
+    let inbox = work.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let source = write_file(&work, "live.bin", &[9u8; 2048]);
+
+    let mut host = node("host", 49401, &inbox, false);
+    let mut guest = node("guest", 49402, &work.join("guest"), false);
+    connect(&mut host, &mut guest, "1357", true).await;
+
+    host.engine.send(Command::UpdateSettings {
+        device_name: "host".into(),
+        port: 49401,
+        auto_accept: true,
+        download_dir: inbox.clone(),
+    });
+    // Give the engine command loop a moment to apply the update to the live
+    // session before the offer arrives.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    guest.engine.send(Command::Offer(vec![source]));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_offer = false;
+    let mut finished = false;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, host.events.recv()).await {
+            Ok(Some(Event::Offer(_))) => saw_offer = true,
+            Ok(Some(Event::TransferDone { .. })) => {
+                finished = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(finished, "live auto accept transfer did not finish");
+    assert!(!saw_offer, "live update still showed the accept prompt");
+    assert_eq!(std::fs::read(inbox.join("live.bin")).unwrap(), vec![9u8; 2048]);
+
+    let _ = std::fs::remove_dir_all(&work);
+}

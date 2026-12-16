@@ -126,6 +126,13 @@ pub enum Command {
     Disconnect,
     Offer(Vec<PathBuf>),
     Decide { transfer: u64, accept: bool },
+    /// Apply changed settings immediately instead of waiting for a restart.
+    UpdateSettings {
+        device_name: String,
+        port: u16,
+        auto_accept: bool,
+        download_dir: PathBuf,
+    },
     Shutdown,
 }
 
@@ -382,6 +389,27 @@ async fn run(
                         }
                     }
                     Command::Disconnect => state.close_session("disconnected"),
+                    Command::UpdateSettings {
+                        device_name,
+                        port,
+                        auto_accept,
+                        download_dir,
+                    } => {
+                        state.settings.device_name = device_name;
+                        if port > 0 {
+                            state.settings.port = port;
+                        }
+                        state.settings.auto_accept = auto_accept;
+                        state.download_dir = download_dir.clone();
+                        if let Some(tx) = &state.session_tx {
+                            let _ = tx
+                                .send(SessionCommand::UpdateConfig {
+                                    auto_accept,
+                                    download_dir,
+                                })
+                                .await;
+                        }
+                    }
                     Command::Offer(paths) => {
                         match &state.session_tx {
                             Some(tx) => {

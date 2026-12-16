@@ -321,6 +321,27 @@ impl App {
             Ok(()) => self.status("Settings saved", false),
             Err(err) => self.status(format!("Could not save settings: {err}"), true),
         }
+        // The engine keeps its own copy of the settings, so tell it about the
+        // change. Without this, enabling auto accept only took effect after
+        // restarting the app, and a running session kept showing the Accept
+        // prompt.
+        let settings = &self.config.settings;
+        self.engine.send(Command::UpdateSettings {
+            device_name: settings.device_name.clone(),
+            port: settings.port,
+            auto_accept: settings.auto_accept,
+            download_dir: self.config.download_dir(),
+        });
+        // If a prompt is already on screen when auto accept is turned on,
+        // accept it right away instead of leaving stale buttons visible.
+        if self.config.settings.auto_accept {
+            if let Some(offer) = self.offer.take() {
+                self.engine.send(Command::Decide {
+                    transfer: offer.transfer,
+                    accept: true,
+                });
+            }
+        }
     }
 
     /// Rebuild and install the theme from the current form state, so picking a

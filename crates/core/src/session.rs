@@ -69,6 +69,11 @@ pub enum SessionCommand {
         accept: bool,
         reason: String,
     },
+    /// Apply live settings without dropping the connection.
+    UpdateConfig {
+        auto_accept: bool,
+        download_dir: PathBuf,
+    },
     Close,
 }
 
@@ -334,7 +339,7 @@ struct FileJob {
 pub async fn run_session(
     role: Role,
     handshake: Handshake,
-    cfg: SessionConfig,
+    mut cfg: SessionConfig,
     mut commands: mpsc::Receiver<SessionCommand>,
     events: mpsc::Sender<SessionEvent>,
 ) {
@@ -405,6 +410,13 @@ pub async fn run_session(
                                 incoming = None;
                             }
                         }
+                    }
+                    Some(SessionCommand::UpdateConfig {
+                        auto_accept,
+                        download_dir,
+                    }) => {
+                        cfg.auto_accept = auto_accept;
+                        cfg.download_dir = download_dir;
                     }
                     Some(SessionCommand::Close) | None => {
                         let _ = out_tx.send(OutMsg::Frame(Frame::Bye { reason: "closed by user".into() })).await;
