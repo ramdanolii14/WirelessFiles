@@ -435,9 +435,14 @@ pub async fn run_session(
                         }
                         let accepted: Vec<u32> = files.iter().map(|m| m.index).collect();
                         incoming = Some(Incoming::new(transfer, files.clone(), &cfg.download_dir));
-                        let _ = events.send(SessionEvent::Offer { transfer, files }).await;
                         if cfg.auto_accept {
+                            // Auto accept means no prompt. Emitting the offer made
+                            // the interface draw the Accept and Decline card on
+                            // top of the progress bar, even though the transfer
+                            // had already started.
                             let _ = out_tx.send(OutMsg::Frame(Frame::Accept { transfer, accepted })).await;
+                        } else {
+                            let _ = events.send(SessionEvent::Offer { transfer, files }).await;
                         }
                     }
                     Message::Frame(Frame::Accept { transfer, .. }) => {

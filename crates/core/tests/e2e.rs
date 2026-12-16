@@ -484,3 +484,48 @@ async fn discovery_finds_a_hosted_room_on_the_same_machine() {
     .await;
     assert!(found.is_some(), "guest did not discover the hosted room");
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_accept_receives_without_offer_prompt() {
+    let work = temp_dir("autoaccept");
+    let inbox = work.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let source = write_file(&work, "auto.bin", &[5u8; 4096]);
+
+    let mut host = node("host", 49391, &inbox, true);
+    let mut guest = node("guest", 49392, &work.join("guest"), false);
+    connect(&mut host, &mut guest, "2468", true).await;
+
+    guest.engine.send(Command::Offer(vec![source]));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_offer = false;
+    let mut finished = false;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, host.events.recv()).await {
+            Ok(Some(Event::Offer(_))) => saw_offer = true,
+            Ok(Some(Event::TransferDone { .. })) => {
+                finished = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(finished, "auto accepted transfer did not finish");
+    assert!(
+        !saw_offer,
+        "auto accept must not emit an offer that shows the Accept button"
+    );
+
+    let saved = inbox.join("auto.bin");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !saved.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(std::fs::read(&saved).unwrap(), vec![5u8; 4096]);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
